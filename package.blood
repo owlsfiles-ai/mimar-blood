@@ -1,0 +1,5 @@
+Package {
+    name: "mimar_blood"
+    version: "0.1.0"
+    entry: "mimar_blood.main"
+}
