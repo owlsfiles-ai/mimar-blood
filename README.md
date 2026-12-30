@@ -20,10 +20,11 @@
 ## الاستعمال
 
 ```sh
-blood test                       # 8 اختبارات
+blood test                       # 13 اختبارًا
 blood run -- info  drawing.dxf   # كيانات وحدود
 blood run -- svg   drawing.dxf out.svg
 blood run -- check drawing.dxf
+blood run -- find  drawing.dxf غرفه  # بحث في النصوص والطبقات
 blood build --release -o mimar-blood
 ```
 
@@ -35,6 +36,16 @@ blood build --release -o mimar-blood
 - رفض صريح: DWG والثنائي وNaN ونصف قطر فاسد، وعدّ غير المدعوم.
 - SVG مهرّب XML، كتابة ذرّية (`write_atomic`)، عربي MTEXT محفوظ.
 - عيّنة أصلية: `samples/room.dxf`.
+
+## ما الجديد في 0.2.0
+
+نفس تعميم نسخة Rust من تحديثات مِعمار الرئيسي، بحدودها نفسها:
+POLYLINE/VERTEX مع bulge (والشبكات تُعدّ لا تُزوَّر)، فكّ
+$DWGCODEPAGE ‏Windows-1256/1252 فقط مع تحذير عددي لغيرهما، OCS
+‏210/220/230 بتسطيح ثم تحويل للكيانات المستوية، بحث `find` بتطبيع
+عربي، استعمال عربي/إنجليزي حسب `LANG`، وجمع أكواد MTEXT ‏3 قبل 1.
+لا تصدير DXF ولا BLOCK/INSERT ولا DWG بعد — بذرة نواة لا التطبيق.
+تطبيع البحث هنا يخفّض ASCII واللاتيني-1 فقط (Rust يخفّض يونيكود كاملًا).
 
 ## حدود صريحة
 

@@ -1,12 +1,17 @@
 /// Mi'mar CAD — Blood edition kernel seed.
-/// ASCII DXF parsing (LINE/CIRCLE/ARC/POINT/LWPOLYLINE/TEXT), layers,
-/// bounding boxes, validation and SVG export.
+/// ASCII DXF parsing (LINE/CIRCLE/ARC/POINT/LWPOLYLINE/POLYLINE/TEXT),
+/// layers, bounding boxes, validation, text/layer search, SVG export.
+/// Honors $DWGCODEPAGE for Windows-1256/1252 files that are not UTF-8
+/// and applies OCS extrusion (210/220/230) to planar entities,
+/// mirroring the main Mi'mar app. Kernel seed, not the app.
 /// Blood is early pre-alpha (anomalyco/blood); pinned to 0.0.26.
 namespace mimar_blood
 
 pub struct Pair { code: i64, value: str }
 
-/// kind: 0 LINE, 1 CIRCLE, 2 ARC, 3 POINT, 4 LWPOLYLINE, 5 TEXT
+/// kind: 0 LINE, 1 CIRCLE, 2 ARC, 3 POINT, 4 LWPOLYLINE, 5 TEXT, 6 POLYLINE
+/// path: nums already holds a tessellated outline (OCS-mapped geometry),
+/// while kind keeps the source entity name for reporting.
 pub struct Entity {
     kind: u64,
     layer: str,
@@ -14,6 +19,7 @@ pub struct Entity {
     bulges: Vec<f64>,
     closed: bool,
     text: str,
+    path: bool,
 }
 
 pub struct Drawing {
@@ -25,7 +31,7 @@ pub struct Drawing {
 pub fn kind_name(kind: u64) -> str {
     if kind == 0 { "LINE" } else if kind == 1 { "CIRCLE" }
     else if kind == 2 { "ARC" } else if kind == 3 { "POINT" }
-    else if kind == 4 { "LWPOLYLINE" } else { "TEXT" }
+    else if kind == 4 { "LWPOLYLINE" } else if kind == 6 { "POLYLINE" } else { "TEXT" }
 }
 
 fn parse_i64_or(s: str, fallback: i64) -> i64 {
@@ -62,6 +68,85 @@ fn text_in(pairs: Vec<Pair>, start: u64, end: u64, code: i64) -> str {
 
 fn has_code(pairs: Vec<Pair>, start: u64, end: u64, code: i64) -> bool {
     num_in(pairs, start, end, code).is_some()
+}
+
+
+fn num_or(pairs: Vec<Pair>, start: u64, end: u64, code: i64, fallback: f64) -> f64 {
+    num_in(pairs, start, end, code) ?? fallback
+}
+
+/// OCS axes [ax, ay, az] (9 numbers) from extrusion 210/220/230,
+/// Arbitrary Axis Algorithm as in the main app; empty = identity.
+fn ocs_of(pairs: Vec<Pair>, start: u64, end: u64) -> Vec<f64> {
+    if !has_code(pairs, start, end, 210) && !has_code(pairs, start, end, 220)
+            && !has_code(pairs, start, end, 230) {
+        return []
+    }
+    let nx = num_or(pairs, start, end, 210, 0.0)
+    let ny = num_or(pairs, start, end, 220, 0.0)
+    let nz = num_or(pairs, start, end, 230, 1.0)
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    if !std.f64.is_finite(len) || len < 0.000000000001 { return [] }
+    nx = nx / len
+    ny = ny / len
+    nz = nz / len
+    if std.f64.abs(nx) < 0.000000000001 && std.f64.abs(ny) < 0.000000000001 && nz > 0.0 {
+        return []
+    }
+    let axx = 0.0
+    let axy = 0.0
+    let axz = 0.0
+    if std.f64.abs(nx) < 0.015625 && std.f64.abs(ny) < 0.015625 {
+        axx = nz
+        axz = -nx
+    } else {
+        axx = -ny
+        axy = nx
+    }
+    let al = std.f64.sqrt(axx * axx + axy * axy + axz * axz)
+    if al < 0.000000000001 {
+        axx = 1.0
+        axy = 0.0
+        axz = 0.0
+    } else {
+        axx = axx / al
+        axy = axy / al
+        axz = axz / al
+    }
+    [axx, axy, axz,
+     ny * axz - nz * axy, nz * axx - nx * axz, nx * axy - ny * axx,
+     nx, ny, nz]
+}
+
+/// Map an OCS point to WCS x/y (z dropped: this seed is 2D).
+fn ocs_map(o: Vec<f64>, x: f64, y: f64, z: f64) -> Vec<f64> {
+    [x * o[0] + y * o[3] + z * o[6], x * o[1] + y * o[4] + z * o[7]]
+}
+
+fn ocs_map_pts(o: Vec<f64>, pts: Vec<f64>, z: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    loop {
+        if i + 1 >= pts.len() { break }
+        let q = ocs_map(o, pts[i], pts[i + 1], z)
+        out.push(q[0])
+        out.push(q[1])
+        i += 2
+    }
+    out
+}
+
+/// Long MTEXT: code-3 chunks followed by code 1, joined (main-app rule).
+fn mtext_in(pairs: Vec<Pair>, start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    loop {
+        if i >= end { break }
+        if pairs[i].code == 3 { out.push(pairs[i].value) }
+        i += 1
+    }
+    out.push(text_in(pairs, start, end, 1))
+    out
 }
 
 pub fn parse_dxf(text: str) -> Drawing {
@@ -102,30 +187,120 @@ pub fn parse_dxf(text: str) -> Drawing {
             }
             let layer_raw = text_in(pairs, start, end, 8)
             let layer = if layer_raw.is_empty() { "0" } else { layer_raw }
-            if kind == "LINE" && has_code(pairs, start, end, 10) && has_code(pairs, start, end, 20) && has_code(pairs, start, end, 11) && has_code(pairs, start, end, 21) {
-                entities.push(Entity { kind: 0, layer: layer, closed: false, text: "", bulges: [],
+            let next_j = end
+            if kind == "POLYLINE" {
+                // Old-style polyline: VERTEX entities follow until SEQEND.
+                let flags = parse_i64_or(text_in(pairs, start, end, 70), 0)
+                let nums: Vec<f64> = []
+                let bulges: Vec<f64> = []
+                let k = end
+                loop {
+                    if k >= pairs.len() || pairs[k].code != 0
+                            || pairs[k].value.trim() != "VERTEX" { break }
+                    let vs = k + 1
+                    let ve = vs
+                    loop {
+                        if ve >= pairs.len() || pairs[ve].code == 0 { break }
+                        ve += 1
+                    }
+                    if has_code(pairs, vs, ve, 10) && has_code(pairs, vs, ve, 20) {
+                        nums.push(num_or(pairs, vs, ve, 10, 0.0))
+                        nums.push(num_or(pairs, vs, ve, 20, 0.0))
+                        bulges.push(num_or(pairs, vs, ve, 42, 0.0))
+                    }
+                    k = ve
+                }
+                if k < pairs.len() && pairs[k].code == 0
+                        && pairs[k].value.trim() == "SEQEND" {
+                    k += 1
+                    loop {
+                        if k >= pairs.len() || pairs[k].code == 0 { break }
+                        k += 1
+                    }
+                }
+                next_j = k
+                if (flags / 16) % 2 == 1 || (flags / 32) % 2 == 1 || (flags / 64) % 2 == 1 {
+                    skipped += 1 // polygon-mesh/polyface: counted, not faked
+                } else if nums.len() < 4 {
+                    warnings += 1
+                } else {
+                    let closed = flags % 2 == 1
+                    let is_3d = flags % 16 >= 8
+                    let o = if is_3d { [] } else { ocs_of(pairs, start, end) }
+                    if o.len() == 9 {
+                        let tmp = Entity { kind: 6, layer: "", closed: closed,
+                            path: false, text: "", nums: nums, bulges: bulges }
+                        let mapped = ocs_map_pts(o, outline(tmp),
+                            num_or(pairs, start, end, 38, 0.0))
+                        entities.push(Entity { kind: 6, layer: layer, closed: closed,
+                            path: true, text: "", nums: mapped, bulges: [] })
+                    } else {
+                        entities.push(Entity { kind: 6, layer: layer, closed: closed,
+                            path: false, text: "", nums: nums, bulges: bulges })
+                    }
+                }
+            } else if kind == "LINE" && has_code(pairs, start, end, 10) && has_code(pairs, start, end, 20) && has_code(pairs, start, end, 11) && has_code(pairs, start, end, 21) {
+                entities.push(Entity { kind: 0, layer: layer, closed: false, path: false, text: "", bulges: [],
                     nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
                            num_in(pairs, start, end, 11) ?? 0.0, num_in(pairs, start, end, 21) ?? 0.0] })
             } else if kind == "POINT" && has_code(pairs, start, end, 10) {
-                entities.push(Entity { kind: 3, layer: layer, closed: false, text: "", bulges: [],
-                    nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0] })
+                let o = ocs_of(pairs, start, end)
+                let px = num_or(pairs, start, end, 10, 0.0)
+                let py = num_or(pairs, start, end, 20, 0.0)
+                let q: Vec<f64> = if o.len() == 9 {
+                    ocs_map(o, px, py, num_or(pairs, start, end, 30, 0.0))
+                } else { [px, py] }
+                entities.push(Entity { kind: 3, layer: layer, closed: false, path: false, text: "", bulges: [],
+                    nums: q })
             } else if kind == "CIRCLE" && has_code(pairs, start, end, 10) && has_code(pairs, start, end, 20) && has_code(pairs, start, end, 40)
                     && (num_in(pairs, start, end, 40) ?? 0.0) > 0.0 {
-                entities.push(Entity { kind: 1, layer: layer, closed: true, text: "", bulges: [],
-                    nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
-                           num_in(pairs, start, end, 40) ?? 0.0] })
+                let o = ocs_of(pairs, start, end)
+                if o.len() == 9 {
+                    // Tilted/mirrored plane: tessellate in OCS, then map.
+                    let pts = arc_points(num_or(pairs, start, end, 10, 0.0),
+                        num_or(pairs, start, end, 20, 0.0),
+                        num_or(pairs, start, end, 40, 0.0), 0.0, 360.0)
+                    entities.push(Entity { kind: 1, layer: layer, closed: true, path: true,
+                        text: "", bulges: [],
+                        nums: ocs_map_pts(o, pts, num_or(pairs, start, end, 30, 0.0)) })
+                } else {
+                    entities.push(Entity { kind: 1, layer: layer, closed: true, path: false, text: "", bulges: [],
+                        nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
+                               num_in(pairs, start, end, 40) ?? 0.0] })
+                }
             } else if kind == "ARC" && has_code(pairs, start, end, 10) && has_code(pairs, start, end, 20) && has_code(pairs, start, end, 40)
                     && (num_in(pairs, start, end, 40) ?? 0.0) > 0.0
                     && has_code(pairs, start, end, 50) && has_code(pairs, start, end, 51) {
-                entities.push(Entity { kind: 2, layer: layer, closed: false, text: "", bulges: [],
-                    nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
-                           num_in(pairs, start, end, 40) ?? 0.0,
-                           num_in(pairs, start, end, 50) ?? 0.0, num_in(pairs, start, end, 51) ?? 0.0] })
+                let o = ocs_of(pairs, start, end)
+                if o.len() == 9 {
+                    let pts = arc_points(num_or(pairs, start, end, 10, 0.0),
+                        num_or(pairs, start, end, 20, 0.0),
+                        num_or(pairs, start, end, 40, 0.0),
+                        num_or(pairs, start, end, 50, 0.0),
+                        num_or(pairs, start, end, 51, 0.0))
+                    entities.push(Entity { kind: 2, layer: layer, closed: false, path: true,
+                        text: "", bulges: [],
+                        nums: ocs_map_pts(o, pts, num_or(pairs, start, end, 30, 0.0)) })
+                } else {
+                    entities.push(Entity { kind: 2, layer: layer, closed: false, path: false, text: "", bulges: [],
+                        nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
+                               num_in(pairs, start, end, 40) ?? 0.0,
+                               num_in(pairs, start, end, 50) ?? 0.0, num_in(pairs, start, end, 51) ?? 0.0] })
+                }
             } else if kind == "TEXT" || kind == "MTEXT" {
-                entities.push(Entity { kind: 5, layer: layer, closed: false, bulges: [],
-                    text: clean_mtext(text_in(pairs, start, end, 1)),
-                    nums: [num_in(pairs, start, end, 10) ?? 0.0, num_in(pairs, start, end, 20) ?? 0.0,
-                           num_in(pairs, start, end, 40) ?? 1.0] })
+                let o = ocs_of(pairs, start, end)
+                let px = num_or(pairs, start, end, 10, 0.0)
+                let py = num_or(pairs, start, end, 20, 0.0)
+                let q: Vec<f64> = if o.len() == 9 {
+                    ocs_map(o, px, py, num_or(pairs, start, end, 30, 0.0))
+                } else { [px, py] }
+                entities.push(Entity { kind: 5, layer: layer, closed: false, path: false, bulges: [],
+                    text: clean_mtext(if kind == "MTEXT" {
+                        mtext_in(pairs, start, end)
+                    } else {
+                        text_in(pairs, start, end, 1)
+                    }),
+                    nums: [q[0], q[1], num_in(pairs, start, end, 40) ?? 1.0] })
             } else if kind == "LWPOLYLINE" {
                 let nums: Vec<f64> = []
                 let bulges: Vec<f64> = []
@@ -159,8 +334,18 @@ pub fn parse_dxf(text: str) -> Drawing {
                     bulges.push(pending_bulge)
                 }
                 if nums.len() >= 4 {
-                    entities.push(Entity { kind: 4, layer: layer, closed: closed,
-                        text: "", nums: nums, bulges: bulges })
+                    let o = ocs_of(pairs, start, end)
+                    if o.len() == 9 {
+                        let tmp = Entity { kind: 4, layer: "", closed: closed,
+                            path: false, text: "", nums: nums, bulges: bulges }
+                        let mapped = ocs_map_pts(o, outline(tmp),
+                            num_or(pairs, start, end, 38, 0.0))
+                        entities.push(Entity { kind: 4, layer: layer, closed: closed,
+                            path: true, text: "", nums: mapped, bulges: [] })
+                    } else {
+                        entities.push(Entity { kind: 4, layer: layer, closed: closed, path: false,
+                            text: "", nums: nums, bulges: bulges })
+                    }
                 } else {
                     warnings += 1
                 }
@@ -169,7 +354,7 @@ pub fn parse_dxf(text: str) -> Drawing {
             } else {
                 skipped += 1
             }
-            j = end
+            j = next_j
         } else {
             j += 1
         }
@@ -251,6 +436,196 @@ pub fn clean_mtext(s: str) -> str {
     out
 }
 
+
+// Windows codepage tables for bytes 0x80..=0xFF.
+fn cp1256_table() -> Vec<u64> { [8364, 1662, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 1657, 8249, 338, 1670, 1688, 1672, 1711, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 1705, 8482, 1681, 8250, 339, 8204, 8205, 1722, 160, 1548, 162, 163, 164, 165, 166, 167, 168, 169, 1726, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 1563, 187, 188, 189, 190, 1567, 1729, 1569, 1570, 1571, 1572, 1573, 1574, 1575, 1576, 1577, 1578, 1579, 1580, 1581, 1582, 1583, 1584, 1585, 1586, 1587, 1588, 1589, 1590, 215, 1591, 1592, 1593, 1594, 1600, 1601, 1602, 1603, 224, 1604, 226, 1605, 1606, 1607, 1608, 231, 232, 233, 234, 235, 1609, 1610, 238, 239, 1611, 1612, 1613, 1614, 244, 1615, 1616, 247, 1617, 249, 1618, 251, 252, 8206, 8207, 1746] }
+fn cp1252_table() -> Vec<u64> { [8364, 65533, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 65533, 381, 65533, 65533, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 65533, 382, 376, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255] }
+
+fn decode_table(bytes: Vec<u8>, table: Vec<u64>) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= bytes.len() { break }
+        let b = bytes[i].to_u64()
+        if b < 128 {
+            append_codepoint(mut out, b)
+        } else {
+            append_codepoint(mut out, table[b - 128])
+        }
+        i += 1
+    }
+    out
+}
+
+/// $DWGCODEPAGE value from the header (first 64 KiB), uppercased; "" if none.
+pub fn dwg_codepage(bytes: Vec<u8>) -> str {
+    let head = ""
+    let n = if bytes.len() < 65536 { bytes.len() } else { 65536 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        append_codepoint(mut head, bytes[i].to_u64())
+        i += 1
+    }
+    let at = try { head.find("$$DWGCODEPAGE")? } catch {
+        std.NotFound {} => return "",
+    }
+    let chars: Vec<std.text.Char> = []
+    for c in head.chars() { chars.push(c) }
+    let token = ""
+    let tokens: u64 = 0
+    let j = at + 12
+    let in_token = false
+    loop {
+        if j >= chars.len() { break }
+        let c = chars[j].to_u64()
+        let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122) || c == 95
+        if word {
+            if !in_token {
+                in_token = true
+                tokens += 1
+                token = ""
+            }
+            append_codepoint(mut token, if c >= 97 && c <= 122 { c - 32 } else { c })
+        } else if in_token {
+            in_token = false
+            if tokens >= 2 { break }
+        }
+        j += 1
+    }
+    if tokens >= 2 { token } else { "" }
+}
+
+/// Decode DXF bytes: UTF-8 when valid, else $DWGCODEPAGE. Only
+/// Windows-1256 (Arabic) and Windows-1252 are decoded exactly in this
+/// seed; other codepages fall back to 1252 and parse_dxf_bytes counts
+/// a warning instead of silently mangling text (the main app decodes more).
+pub fn decode_dxf_bytes(bytes: Vec<u8>) -> str {
+    let raw = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187
+            && bytes[2] == 191 {
+        bytes.slice(3, bytes.len())
+    } else { bytes }
+    let utf8 = try { std.text.from_utf8(raw.clone())? } catch {
+        std.Malformed {} => "",
+    }
+    if !utf8.is_empty() || raw.is_empty() { return utf8 }
+    let cp = dwg_codepage(raw)
+    if cp == "ANSI_1256" || cp == "CP1256" {
+        decode_table(raw, cp1256_table())
+    } else {
+        decode_table(raw, cp1252_table())
+    }
+}
+
+pub fn parse_dxf_bytes(bytes: Vec<u8>) -> Drawing {
+    let raw = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187
+            && bytes[2] == 191 {
+        bytes.slice(3, bytes.len())
+    } else { bytes }
+    let is_utf8 = try {
+        let _t = std.text.from_utf8(raw.clone())?
+        true
+    } catch {
+        std.Malformed {} => false,
+    }
+    let d = parse_dxf(decode_dxf_bytes(raw.clone()))
+    if !is_utf8 {
+        let cp = dwg_codepage(raw)
+        if cp != "ANSI_1256" && cp != "CP1256" && cp != "ANSI_1252" && cp != "CP1252" {
+            d.warnings += 1
+        }
+    }
+    d
+}
+
+/// Arabic-aware search normalization, mirroring the main app's find:
+/// diacritics/tatweel dropped, hamza/ة/ى folded, Arabic-Indic digits
+/// to Western, lowercased (ASCII + Latin-1 here), whitespace collapsed.
+pub fn normalize_search(s: str) -> str {
+    let out = ""
+    for c0 in s.chars() {
+        let c = c0.to_u64()
+        let drop = (c >= 768 && c <= 879) || (c >= 1611 && c <= 1631)
+            || c == 1648 || (c >= 1750 && c <= 1756)
+            || (c >= 1759 && c <= 1764) || c == 1767 || c == 1768
+            || (c >= 1770 && c <= 1773) || c == 1600
+            || (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238)
+            || (c >= 8294 && c <= 8297)
+        if !drop {
+            let m = c
+            if c == 1571 || c == 1573 || c == 1570 || c == 1649 { m = 1575 }
+            else if c == 1577 { m = 1607 }
+            else if c == 1609 || c == 1740 { m = 1610 }
+            else if c == 1572 { m = 1608 }
+            else if c == 1574 { m = 1610 }
+            else if c == 1705 { m = 1603 }
+            else if c >= 1632 && c <= 1641 { m = 48 + c - 1632 }
+            else if c >= 1776 && c <= 1785 { m = 48 + c - 1776 }
+            else if c >= 65 && c <= 90 { m = c + 32 }
+            else if c >= 192 && c <= 222 && c != 215 { m = c + 32 }
+            if m == 32 || m == 9 || m == 10 || m == 13 {
+                if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+            } else {
+                append_codepoint(mut out, m)
+            }
+        }
+    }
+    out.trim()
+}
+
+pub struct SearchHit {
+    kind: str,
+    label: str,
+    layer: str,
+    x: f64,
+    y: f64,
+    has_pos: bool,
+}
+
+fn all_terms(s: str, terms: Vec<str>) -> bool {
+    for t in terms {
+        if !t.is_empty() && !s.contains(t) { return false }
+    }
+    true
+}
+
+/// Find texts and layers; every query term must match. Exact text
+/// matches first, then partial texts, then layers (main-app order).
+pub fn search(d: Drawing, query: str) -> Vec<SearchHit> {
+    let q = normalize_search(query)
+    let exact: Vec<SearchHit> = []
+    let partial: Vec<SearchHit> = []
+    let layer_hits: Vec<SearchHit> = []
+    if q.is_empty() { return exact }
+    let terms = q.split(" ")
+    let layer_names: Vec<str> = []
+    for e in d.entities {
+        let seen = false
+        for name in layer_names {
+            if name == e.layer { seen = true }
+        }
+        if !seen { layer_names.push(e.layer.clone()) }
+        if e.kind == 5 {
+            let n = normalize_search(e.text)
+            if all_terms(n, terms) {
+                let hit = SearchHit { kind: "TEXT", label: e.text.clone(), layer: e.layer.clone(),
+                    x: e.nums[0], y: e.nums[1], has_pos: true }
+                if n == q { exact.push(hit) } else { partial.push(hit) }
+            }
+        }
+    }
+    for name in layer_names {
+        if all_terms(normalize_search(name), terms) {
+            layer_hits.push(SearchHit { kind: "LAYER", label: name.clone(), layer: name.clone(),
+                x: 0.0, y: 0.0, has_pos: false })
+        }
+    }
+    for h in partial { exact.push(SearchHit { kind: h.kind.clone(), label: h.label.clone(), layer: h.layer.clone(), x: h.x, y: h.y, has_pos: h.has_pos }) }
+    for h in layer_hits { exact.push(SearchHit { kind: h.kind.clone(), label: h.label.clone(), layer: h.layer.clone(), x: h.x, y: h.y, has_pos: h.has_pos }) }
+    exact
+}
+
 pub fn xml_escape(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         .replace("\"", "&quot;")
@@ -308,6 +683,7 @@ pub fn bulge_points(ax: f64, ay: f64, bx: f64, by: f64, bulge: f64) -> Vec<f64> 
 }
 
 pub fn outline(e: Entity) -> Vec<f64> {
+    if e.path { return e.nums.clone() }
     if e.kind == 0 { return e.nums.clone() }
     if e.kind == 3 || e.kind == 5 { return [e.nums[0], e.nums[1]] }
     if e.kind == 1 { return arc_points(e.nums[0], e.nums[1], e.nums[2], 0.0, 360.0) }
@@ -465,12 +841,14 @@ pub fn validate_count(d: Drawing) -> u64 {
 }
 
 fn load(path: str) -> Drawing needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text(path)?
-    if text.starts_with("AC10") || text.starts_with("AutoCAD Binary DXF") {
+    let bytes = std.sys.Fs.read(path)?
+    let head = decode_table(bytes.slice(0, if bytes.len() < 18 { bytes.len() } else { 18 }),
+        cp1252_table())
+    if head.starts_with("AC10") || head.starts_with("AutoCAD Binary DXF") {
         std.sys.Stdio.eprintln("error: DWG/binary DXF not supported yet; export ASCII DXF")
         return Drawing { entities: [], skipped: 0, warnings: 1 }
     }
-    parse_dxf(text)
+    parse_dxf_bytes(bytes)
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed } {
@@ -478,21 +856,52 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         let raw_args = std.os.args()
         // `blood run -- info f` passes args without a program name;
         // a built binary may include one. Normalise both.
-        let args = if raw_args.len() > 0 && (raw_args[0] == "info" || raw_args[0] == "svg" || raw_args[0] == "check") {
+        let args = if raw_args.len() > 0 && (raw_args[0] == "info" || raw_args[0] == "svg" || raw_args[0] == "check" || raw_args[0] == "find") {
             raw_args
         } else if raw_args.len() > 1 {
             raw_args.slice(1, raw_args.len())
         } else {
             raw_args
         }
-        if args.len() >= 2 && args[0] == "info" {
+        if args.len() >= 3 && args[0] == "find" {
+            let d = load(args[1])?
+            let query = ""
+            let qi: u64 = 2
+            loop {
+                if qi >= args.len() { break }
+                if qi > 2 { query.push(" ") }
+                query.push(args[qi])
+                qi += 1
+            }
+            let hits = search(d, query)
+            let out = ""
+            for h in hits {
+                out.push(h.kind)
+                if h.has_pos {
+                    out.push(" [")
+                    out.push(h.layer)
+                    out.push("] ")
+                    out.push(h.label)
+                    out.push(" @ (")
+                    out.push(fmt(h.x))
+                    out.push(", ")
+                    out.push(fmt(h.y))
+                    out.push(")\n")
+                } else {
+                    out.push(" ")
+                    out.push(h.label)
+                    out.push("\n")
+                }
+            }
+            std.sys.Stdio.write_out(out)?
+        } else if args.len() >= 2 && args[0] == "info" {
             let d = load(args[1])?
             let out = "entities: "
             std.text.push_u64(mut out, d.entities.len())
             out.push("\n")
             let k: u64 = 0
             loop {
-                if k > 5 { break }
+                if k > 6 { break }
                 let count: u64 = 0
                 for e in d.entities {
                     if e.kind == k { count += 1 }
@@ -548,7 +957,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             out.push(if issues == 0 { " entities, no issues\n" } else { "\n" })
             std.sys.Stdio.write_out(out)?
         } else {
-            std.sys.Stdio.eprintln("mimar (Blood edition) 0.1.0 — usage: mimar info|check <file.dxf> | mimar svg <file.dxf> <out.svg>")
+            // Seed localization: Arabic/English usage from the locale.
+            let lang = std.sys.Env.var("LC_ALL") ?? std.sys.Env.var("LANG") ?? ""
+            if lang.starts_with("ar") {
+                std.sys.Stdio.eprintln("مِعمار (نسخة Blood) 0.2.0 — الاستعمال: mimar info|check <file.dxf> | mimar svg <file.dxf> <out.svg> | mimar find <file.dxf> <نص>")
+            } else {
+                std.sys.Stdio.eprintln("mimar (Blood edition) 0.2.0 — usage: mimar info|check <file.dxf> | mimar svg <file.dxf> <out.svg> | mimar find <file.dxf> <query>")
+            }
         }
     }
 }
@@ -616,4 +1031,53 @@ test "negative coordinates" {
     let d = parse_dxf("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n-50\n20\n-40\n11\n-10\n21\n-5\n0\nENDSEC\n")
     let bb = bbox(d)
     assert bb[0] == -50.0 && bb[1] == -40.0 && bb[2] == -10.0 && bb[3] == -5.0
+}
+
+
+test "old polyline vertex bulge honored" {
+    let d = parse_dxf("0\nSECTION\n2\nENTITIES\n0\nPOLYLINE\n8\nW\n70\n1\n10\n0\n20\n0\n30\n0\n0\nVERTEX\n8\nW\n10\n0\n20\n0\n42\n1.0\n0\nVERTEX\n8\nW\n10\n20\n20\n0\n0\nSEQEND\n8\nW\n0\nENDSEC\n")
+    assert d.entities.len() == 1
+    assert d.entities[0].kind == 6
+    assert d.skipped == 0
+    let bb = bbox(d)
+    assert std.f64.abs(bb[3] - 10.0) < 0.05
+}
+
+test "ocs mirror circle and text" {
+    let d = parse_dxf("0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n8\n0\n10\n10\n20\n0\n30\n0\n40\n5\n210\n0\n220\n0\n230\n-1\n0\nTEXT\n8\n0\n10\n10\n20\n2\n30\n0\n40\n1\n1\nHi\n210\n0\n220\n0\n230\n-1\n0\nENDSEC\n")
+    let bb = bbox(d)
+    assert std.f64.abs(bb[0] + 15.0) < 0.05 && std.f64.abs(bb[2] + 5.0) < 0.05
+    let hits = search(d, "hi")
+    assert hits.len() == 1 && hits[0].x == -10.0 && hits[0].y == 2.0
+}
+
+test "dwgcodepage windows1256 arabic text and search" {
+    let bytes = std.bytes.of_str("0\nSECTION\n2\nHEADER\n9\n$$DWGCODEPAGE\n3\nANSI_1256\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n")
+    for b in [199u64, 225, 195, 200, 230, 199, 200] { bytes.push(b.to_u8()) }
+    for b in std.bytes.of_str("\n10\n1\n20\n2\n40\n1\n1\n") { bytes.push(b) }
+    for b in [219u64, 209, 221, 201] { bytes.push(b.to_u8()) }
+    for b in std.bytes.of_str("\n0\nENDSEC\n0\nEOF\n") { bytes.push(b) }
+    let d = parse_dxf_bytes(bytes)
+    assert d.warnings == 0
+    let hits = search(d, "غرفه")
+    assert hits.len() == 1 && hits[0].label == "غرفة"
+    let layer_hits = search(d, "الابواب")
+    assert layer_hits.len() == 1 && layer_hits[0].kind == "LAYER"
+    assert layer_hits[0].label == "الأبواب"
+}
+
+test "search exact first terms and layers" {
+    let d = parse_dxf("0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\nROOMS\n10\n0\n20\n0\n40\n1\n1\nKitchen sink\n0\nTEXT\n8\nROOMS\n10\n5\n20\n0\n40\n1\n1\nKitchen\n0\nLINE\n8\nKITCHEN-WALLS\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n")
+    let hits = search(d, "kitchen")
+    assert hits.len() == 3
+    assert hits[0].label == "Kitchen"
+    assert hits[1].label == "Kitchen sink"
+    assert hits[2].kind == "LAYER"
+    assert search(d, "kitchen sink").len() == 1
+    assert normalize_search("الأَبْواب ٣") == "الابواب 3"
+}
+
+test "mtext code3 chunks joined" {
+    let d = parse_dxf("0\nSECTION\n2\nENTITIES\n0\nMTEXT\n8\n0\n10\n0\n20\n0\n40\n1\n3\nFirst part \n3\nsecond \n1\nthird\n0\nENDSEC\n")
+    assert search(d, "second third").len() == 1
 }
